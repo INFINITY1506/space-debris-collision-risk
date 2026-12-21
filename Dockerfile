@@ -45,6 +45,7 @@ RUN python download_models.py
 
 # Cloud Run supplies PORT. Thread limits keep one inference request predictable.
 ENV PORT=8080 \
+    TRUSTED_PROXY_HOPS=1 \
     PYTHONUNBUFFERED=1 \
     OMP_NUM_THREADS=1 \
     MKL_NUM_THREADS=1

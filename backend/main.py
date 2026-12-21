@@ -67,6 +67,9 @@ CATALOG_SNAPSHOT_URI = os.getenv("CATALOG_SNAPSHOT_URI", "").strip()
 SYNC_CATALOG_SNAPSHOT_ON_STARTUP = os.getenv("SYNC_CATALOG_SNAPSHOT_ON_STARTUP", "true").lower() in {"1", "true", "yes"}
 REFRESH_TLE_ON_STARTUP = os.getenv("REFRESH_TLE_ON_STARTUP", "false").lower() in {"1", "true", "yes"}
 ALLOW_STALE_CATALOG = os.getenv("ALLOW_STALE_CATALOG", "true").lower() in {"1", "true", "yes"}
+# Number of reverse proxies in front of the app that append to X-Forwarded-For.
+# 0 (default) uses the socket peer address; the Docker image sets 1 for Cloud Run.
+TRUSTED_PROXY_HOPS = max(0, int(os.getenv("TRUSTED_PROXY_HOPS", "0")))
 
 # ---------------------------------------------------------------------------
 # Global predictor instance (shared across requests)
@@ -251,14 +254,26 @@ async def strip_api_prefix(request: Request, call_next):
 # ---------------------------------------------------------------------------
 # Middleware: rate limiting
 # ---------------------------------------------------------------------------
+def _client_ip(request: Request) -> str:
+    """Return the client address used for rate limiting.
+
+    Client-supplied headers are never trusted on their own. Each trusted proxy in
+    front of the app appends the address it saw to X-Forwarded-For, so with
+    TRUSTED_PROXY_HOPS=N the client is the Nth entry from the right. Anything to
+    the left of that was written by the client and can be forged.
+    """
+    peer = request.client.host if request.client else "unknown"
+    if TRUSTED_PROXY_HOPS <= 0:
+        return peer
+    hops = [h.strip() for h in request.headers.get("x-forwarded-for", "").split(",") if h.strip()]
+    if len(hops) < TRUSTED_PROXY_HOPS:
+        return peer
+    return hops[-TRUSTED_PROXY_HOPS]
+
+
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
-    forwarded_for = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    client_ip = (
-        request.headers.get("cf-connecting-ip")
-        or forwarded_for
-        or (request.client.host if request.client else "unknown")
-    )
+    client_ip = _client_ip(request)
     if request.url.path not in ("/health", "/api/health", "/docs", "/redoc", "/openapi.json"):
         if not check_rate_limit(client_ip):
             return JSONResponse(
@@ -620,6 +635,24 @@ async def generic_exception_handler(request: Request, exc: Exception):
 # Serve frontend static files (production / Railway deployment)
 # ---------------------------------------------------------------------------
 _FRONTEND_DIST = _ROOT / "frontend" / "dist"
+
+
+def _resolve_frontend_file(dist_root: Path, requested: str) -> Optional[Path]:
+    """Return the built frontend file for a request path, or None.
+
+    The path is resolved (following "..", absolute paths and symlinks) and must
+    stay inside the dist folder, so a request can never read other files on the
+    server.
+    """
+    root = dist_root.resolve()
+    try:
+        candidate = (root / requested).resolve()
+    except (OSError, ValueError):
+        return None
+    if not candidate.is_relative_to(root) or not candidate.is_file():
+        return None
+    return candidate
+
 if _FRONTEND_DIST.exists():
     from fastapi.staticfiles import StaticFiles
     from fastapi.responses import FileResponse, Response
@@ -632,8 +665,8 @@ if _FRONTEND_DIST.exists():
     @app.get("/{full_path:path}")
     async def serve_frontend(full_path: str):
         """Serve frontend SPA — all non-API routes return index.html."""
-        file_path = _FRONTEND_DIST / full_path
-        if file_path.is_file():
+        file_path = _resolve_frontend_file(_FRONTEND_DIST, full_path)
+        if file_path is not None:
             return FileResponse(file_path)
         return FileResponse(_FRONTEND_DIST / "index.html")
 
